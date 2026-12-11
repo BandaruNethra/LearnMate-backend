@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import List
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, APIRouter
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -116,12 +117,45 @@ def get_user_profile(user_id: int, db: Session = Depends(database.get_db)):
         "progress": user.progress or 0
     }
 
+bearer = HTTPBearer(auto_error=False)
+
+
+def chat_user(credentials: HTTPAuthorizationCredentials = Depends(bearer),
+              db: Session = Depends(database.get_db)):
+    denied = HTTPException(401, "Please sign in again", headers={"WWW-Authenticate": "Bearer"})
+    if credentials is None:
+        raise denied
+    try:
+        claims = auth.jwt.decode(credentials.credentials, auth.SECRET_KEY, algorithms=[auth.ALGORITHM],
+                                 options={"require_exp": True, "require_sub": True})
+    except auth.JWTError:
+        raise denied
+    user = db.get(models.User, claims.get("id"))
+    if user is None or user.email != claims["sub"]:
+        raise denied
+    return user
+
+
+@app.get("/chat/history")
+def chat_history(user=Depends(chat_user), db: Session = Depends(database.get_db)):
+    messages = db.query(models.ChatMessage).filter_by(user_id=user.id).order_by(models.ChatMessage.id)
+    return [{"role": message.role, "content": message.content} for message in messages]
+
+
 @app.post("/chat")
-async def chat(request: ChatRequest, db: Session = Depends(database.get_db)):
-    user = db.query(models.User).filter(models.User.id == request.user_id).first()
-    user_context = user.interests if (user and user.interests) else "General Programming"
-    ai_text = generate_learning_response(request.message, user_context)
-    return {"response": ai_text}
+def chat(request: ChatRequest, user=Depends(chat_user), db: Session = Depends(database.get_db)):
+    if request.user_id != user.id:
+        raise HTTPException(403, "Chat belongs to another account")
+    answer = generate_learning_response(request.message, user.interests or "General Programming")
+    if not answer or answer.startswith(("AI Error:", "Backend Error:")):
+        raise HTTPException(503, "Tutor is temporarily unavailable")
+    db.add_all([
+        models.ChatMessage(user_id=user.id, role="user", content=request.message),
+        models.ChatMessage(user_id=user.id, role="assistant", content=answer),
+    ])
+    db.commit()
+    return {"response": answer}
+
 
 @app.get("/generate-quiz/{course_title}")
 async def generate_quiz(course_title: str):
